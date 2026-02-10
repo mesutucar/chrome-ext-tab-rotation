@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>Tab Rotation Options</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: #f9f9f9;
+            color: #333;
+        }
+
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+
+        .header img {
+            width: 128px;
+            height: 128px;
+            margin-bottom: 10px;
+        }
+
+        h1 {
+            font-size: 28px;
+            margin: 0;
+        }
+
+        .section {
+            background: #fff;
+            padding: 20px;
+            margin-bottom: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+        }
+
+        .section h2 {
+            margin-top: 0;
+            font-size: 22px;
+        }
+
+        label {
+            display: block;
+            margin: 15px 0 5px;
+            font-size: 16px;
+        }
+
+        input[type="number"],
+        input[type="checkbox"] {
+            font-size: 16px;
+            margin-right: 10px;
+        }
+
+        label>input[type="checkbox"] {
+            vertical-align: middle;
+            margin-top: -1px;
+            /* Finjuster alignment */
+        }
+
+        button {
+            background-color: #0078d7;
+            border: none;
+            color: white;
+            padding: 10px 15px;
+            border-radius: 5px;
+            font-size: 16px;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+
+        button:hover {
+            background-color: #005fa3;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+
+        th,
+        td {
+            text-align: left;
+            padding: 8px;
+            border-bottom: 1px solid #ddd;
+        }
+
+        td input[type="number"] {
+            width: 80px;
+            /* Giver lidt plads til tal */
+        }
+
+        /* Centrer checkbox i tabelcelle */
+        td input[type="checkbox"] {
+            display: block;
+            margin: 0 auto;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <div class="header">
+            <img src="logo128.png" alt="Logo">
+            <h1>Tab Rotation Options</h1>
+        </div>
+        <div class="section">
+            <h2>Globale Settings</h2>
+            <label>
+                <input type="checkbox" id="fullscreenEnabled">
+                Activate Full-screen
+            </label>
+            <label>
+                <input type="checkbox" id="overlayEnabled">
+                Show count-down overlay
+            </label>
+            <label>
+                <input type="checkbox" id="startAtStartupEnabled">
+                Start rotation at start-up
+            </label>
+            <button id="saveGlobalSettings">Save Globale Settings</button>
+        </div>
+        <div class="section">
+            <h2>Settings Per Tab</h2>
+            <button id="refreshTabList">Refresh tab list</button>
+            <table id="tabSettingsTable">
+                <thead>
+                    <tr>
+                        <th>Title</th>
+                        <th>URL</th>
+                        <th>Refresh</th>
+                        <th>Displaytime (sec)</th>
+                        <th>Include</th>
+                    </tr>
+                </thead>
+                <tbody>
+                </tbody>
+            </table>
+            <button id="saveTabSettings">Save Configuration Per-tab</button>
+        </div>
+    </div>
+    <script src="options.js"></script>
+</body>
+
+</html>
