@@ -7,14 +7,36 @@ let startAtStartupEnabled = false;
 let running = false;
 let paused = false;
 let pendingReloadTabId = null;
-let countdownInterval = null;
 let currentTabDuration = 10;
+let countdownEndsAt = 0; // absolute ms deadline the overlay counts down to
 
 // Tracks whether the persisted running/paused state has been rehydrated after
 // a service-worker restart. MV3 service workers are terminated when idle, which
 // wipes the in-memory globals above; we restore them from chrome.storage.session.
 let stateLoaded = false;
 const RUNTIME_STATE_KEY = 'runtimeState';
+
+// --- Timing core ---------------------------------------------------------
+// chrome.alarms cannot be the primary timer here: in packed / Web-Store builds
+// (this manifest has an update_url) Chrome clamps alarm delays to a 30 second
+// minimum, so a 10s tab duration would never fire on time. Instead:
+//   * setTimeout drives the actual rotation (accurate, sub-second),
+//   * a keepalive ping stops Chrome idling the worker out from under it,
+//   * the absolute due-time is persisted, and
+//   * a periodic 'watchdog' alarm recovers the schedule if the worker is
+//     terminated regardless (worst case: rotation resumes within ~30s).
+let rotateTimeout = null;
+let reloadTimeout = null;
+let keepAliveInterval = null;
+let nextRotateAt = 0;          // absolute ms timestamp the next rotation is due
+let reloadAt = 0;              // absolute ms timestamp the pending reload is due
+let pausedRemaining = null;    // seconds left on the current tab when paused
+let rotationInFlight = false;  // guards against overlapping rotateTabs() runs
+let currentNextTitle = 'Næste';
+let currentRotationTabId = null; // tab the overlay/countdown currently belongs to
+
+const WATCHDOG_ALARM = 'watchdog';
+const WATCHDOG_PERIOD_MINUTES = 0.5; // 30s — the shortest period Chrome honours
 
 // --- Helper: extract the hostname key used for per-tab settings ---
 // Per-tab settings are stored (in options.js) keyed by hostname, e.g. "example.com".
@@ -25,27 +47,179 @@ function getHostKey(url) {
 }
 
 // --- Persist/restore runtime state so rotation survives service-worker restarts ---
-async function persistRuntimeState() {
-    try {
-        await chrome.storage.session.set({ [RUNTIME_STATE_KEY]: { running, paused } });
-    } catch (error) {
+function persistRuntimeState() {
+    // Fire-and-forget: callers must not have to await bookkeeping.
+    return chrome.storage.session.set({
+        [RUNTIME_STATE_KEY]: {
+            running,
+            paused,
+            nextRotateAt,
+            reloadAt,
+            pausedRemaining,
+            pendingReloadTabId,
+            currentTabDuration,
+            countdownEndsAt,
+            currentNextTitle,
+            currentRotationTabId
+        }
+    }).catch(error => {
         console.warn(`[Background] Failed to persist runtime state: ${error?.message || error}`);
-    }
+    });
 }
 
 async function ensureStateLoaded() {
     if (stateLoaded) return;
     try {
-        const data = await chrome.storage.session.get({
-            [RUNTIME_STATE_KEY]: { running: false, paused: false }
-        });
-        const persisted = data[RUNTIME_STATE_KEY] || { running: false, paused: false };
-        running = !!persisted.running;
-        paused = !!persisted.paused;
+        const data = await chrome.storage.session.get({ [RUNTIME_STATE_KEY]: null });
+        const persisted = data[RUNTIME_STATE_KEY];
+        if (persisted) {
+            running = !!persisted.running;
+            paused = !!persisted.paused;
+            nextRotateAt = persisted.nextRotateAt || 0;
+            reloadAt = persisted.reloadAt || 0;
+            pausedRemaining = persisted.pausedRemaining ?? null;
+            countdownEndsAt = persisted.countdownEndsAt || 0;
+            pendingReloadTabId = persisted.pendingReloadTabId ?? null;
+            currentTabDuration = persisted.currentTabDuration ?? 10;
+            currentNextTitle = persisted.currentNextTitle || 'Næste';
+            currentRotationTabId = persisted.currentRotationTabId ?? null;
+        }
     } catch (error) {
         console.warn(`[Background] Failed to load runtime state: ${error?.message || error}`);
     }
     stateLoaded = true;
+}
+
+// --- Timer helpers -------------------------------------------------------
+function startKeepAlive() {
+    if (keepAliveInterval) return;
+    // Touching an extension API resets the worker's idle timer. Without this the
+    // worker is killed mid-countdown and the setTimeout below dies with it.
+    keepAliveInterval = setInterval(() => {
+        try {
+            // Callback form works on every Chrome version and never rejects.
+            chrome.runtime.getPlatformInfo(() => void chrome.runtime.lastError);
+        } catch (error) {
+            /* keepalive ping is best-effort */
+        }
+    }, 20000);
+}
+
+function stopKeepAlive() {
+    if (keepAliveInterval) {
+        clearInterval(keepAliveInterval);
+        keepAliveInterval = null;
+    }
+}
+
+async function ensureWatchdog() {
+    try {
+        const existing = await chrome.alarms.get(WATCHDOG_ALARM);
+        if (!existing) {
+            await chrome.alarms.create(WATCHDOG_ALARM, {
+                delayInMinutes: WATCHDOG_PERIOD_MINUTES,
+                periodInMinutes: WATCHDOG_PERIOD_MINUTES
+            });
+        }
+    } catch (error) {
+        console.warn(`[Background] Failed to create watchdog alarm: ${error?.message || error}`);
+    }
+}
+
+function clearRotateTimer() {
+    if (rotateTimeout) {
+        clearTimeout(rotateTimeout);
+        rotateTimeout = null;
+    }
+}
+
+function clearReloadTimer() {
+    if (reloadTimeout) {
+        clearTimeout(reloadTimeout);
+        reloadTimeout = null;
+    }
+}
+
+// Schedule the next rotation `delaySeconds` from now.
+function scheduleRotation(delaySeconds) {
+    clearRotateTimer();
+    const delayMs = Math.max(0, delaySeconds * 1000);
+    nextRotateAt = Date.now() + delayMs;
+    persistRuntimeState();
+    ensureWatchdog();
+    startKeepAlive();
+    rotateTimeout = setTimeout(() => {
+        rotateTimeout = null;
+        if (running && !paused) rotateTabs();
+    }, delayMs);
+}
+
+function cancelReload() {
+    clearReloadTimer();
+    pendingReloadTabId = null;
+    reloadAt = 0;
+}
+
+// Schedule a pre-emptive reload of `tabId` in `delaySeconds`.
+function scheduleReload(tabId, delaySeconds) {
+    clearReloadTimer();
+    const delayMs = Math.max(0, delaySeconds * 1000);
+    pendingReloadTabId = tabId;
+    reloadAt = Date.now() + delayMs;
+    persistRuntimeState();
+    reloadTimeout = setTimeout(() => {
+        reloadTimeout = null;
+        performPendingReload();
+    }, delayMs);
+}
+
+async function performPendingReload() {
+    if (!running || paused || pendingReloadTabId === null) {
+        cancelReload();
+        return;
+    }
+    const tabId = pendingReloadTabId;
+    try {
+        const tabDetails = await chrome.tabs.get(tabId);
+        // Only reload if the tab is still part of the rotation.
+        const data = await chrome.storage.sync.get({ tabSettings: {} });
+        const config = (data.tabSettings || {})[getHostKey(tabDetails.url)];
+        if (config && config.include === true) {
+            await chrome.tabs.reload(tabId);
+        }
+    } catch (error) {
+        console.warn(`[Background] Pending reload of tab ${tabId} failed: ${error?.message || error}`);
+    }
+    cancelReload();
+    persistRuntimeState();
+}
+
+// Re-arm in-memory timers from the persisted due-times after a worker restart.
+function restoreTimersAfterWake() {
+    if (!running || paused) return;
+    startKeepAlive();
+    ensureWatchdog();
+
+    const now = Date.now();
+
+    if (reloadAt && pendingReloadTabId !== null && !reloadTimeout) {
+        if (now >= reloadAt) performPendingReload();
+        else scheduleReload(pendingReloadTabId, (reloadAt - now) / 1000);
+    }
+
+    if (!rotateTimeout) {
+        if (!nextRotateAt || now >= nextRotateAt) {
+            // Overdue (the worker was asleep past the due time). Go through
+            // scheduleRotation(0) rather than calling rotateTabs() directly: it
+            // sets rotateTimeout synchronously, so a second waker arriving in the
+            // same tick sees the timer as armed and won't rotate a second time.
+            scheduleRotation(0);
+        } else {
+            const remaining = Math.ceil((nextRotateAt - now) / 1000);
+            scheduleRotation(remaining);
+            startCountdown(currentNextTitle, remaining); // Resync the overlay.
+        }
+    }
 }
 
 // --- Helper: ensure overlay content script is present before messaging ---
@@ -73,7 +247,21 @@ async function sendOverlayMessage(tabId, message) {
 
 async function sendOverlayMessageToActiveTab(message) {
     try {
-        // Try to get valid tabs first to determine the correct window
+        // Prefer the tab the rotation actually activated. Deriving the target from
+        // a fresh tabs.query() is both slower (it re-reads storage on every 1s
+        // countdown tick) and wrong when tabs span multiple windows.
+        if (currentRotationTabId !== null) {
+            try {
+                const tab = await chrome.tabs.get(currentRotationTabId);
+                if (tab?.active) {
+                    await sendOverlayMessage(currentRotationTabId, message);
+                    return;
+                }
+            } catch (error) {
+                currentRotationTabId = null; // Tab is gone; fall through to query.
+            }
+        }
+
         const validTabs = await getValidRotationTabs();
         const windowId = validTabs.length > 0 ? validTabs[0].windowId : undefined;
 
@@ -172,48 +360,56 @@ function updateIcon() {
     });
 }
 
-// Start count-down in overlay
+// Start count-down in overlay.
+//
+// The background sends the countdown's absolute DEADLINE once, and overlay.js
+// derives the displayed seconds from the clock. There is deliberately no
+// per-second ticker here: when both sides counted independently they drifted
+// against each other and the display raced to 0 while rotation stayed correct.
+// One authoritative deadline also means the display survives the service worker
+// being terminated, and costs one message per tab instead of one per second.
 function startCountdown(nextTitle, duration) {
     console.log("[Background] Starting countdown:", nextTitle, duration);
+    currentTabDuration = duration; // Store the duration for the current tab
+    currentNextTitle = nextTitle || 'Næste'; // Remembered so a woken worker can resync
+    countdownEndsAt = Date.now() + duration * 1000;
+    persistRuntimeState();
+
     if (!overlayEnabled) {
         console.warn("[Background] Overlay is disabled. Countdown will not be shown.");
-        if (countdownInterval) clearInterval(countdownInterval);
-        countdownInterval = null;
         sendOverlayMessageToActiveTab({
             action: 'hideCountdown'
         });
         return;
     }
 
-    if (countdownInterval) clearInterval(countdownInterval);
+    sendOverlayMessageToActiveTab(buildCountdownMessage());
+}
 
-    let remainingTime = duration;
-    currentTabDuration = duration; // Store the duration for the current tab
-
-    function sendUpdate() {
-        const message = {
+// Snapshot of countdown state for the overlay. While paused we send the frozen
+// number of seconds instead of a deadline, so the overlay holds it steady.
+function buildCountdownMessage() {
+    if (paused) {
+        return {
             action: 'updateCountdown',
-            timeRemaining: remainingTime,
-            nextTabTitle: nextTitle || 'Næste Faneblad',
-            isPaused: paused
+            pausedSeconds: pausedRemaining ?? currentTabDuration,
+            nextTabTitle: currentNextTitle || 'Næste',
+            isPaused: true
         };
-        sendOverlayMessageToActiveTab(message);
     }
+    return {
+        action: 'updateCountdown',
+        endsAt: countdownEndsAt,
+        nextTabTitle: currentNextTitle || 'Næste',
+        isPaused: false
+    };
+}
 
-    sendUpdate(); // Send initial update immediately
-
-    countdownInterval = setInterval(() => {
-        if (!paused) {
-            remainingTime--;
-        }
-        sendUpdate();
-
-        if (remainingTime <= 0 && !paused) {
-            clearInterval(countdownInterval);
-            countdownInterval = null;
-            // Hiding countdown is now primarily handled by new tab activation or stopRotation
-        }
-    }, 1000);
+// Push the current countdown state to the active rotation tab (used when a tab
+// finishes (re)loading and its freshly-created overlay has nothing to show yet).
+function resendCountdownState() {
+    if (!running || !overlayEnabled) return;
+    sendOverlayMessageToActiveTab(buildCountdownMessage());
 }
 
 // Function to rotate between tabs - NOW USING getValidRotationTabs
@@ -221,6 +417,19 @@ async function rotateTabs() {
     console.log("[Background] Rotating tabs...");
     if (paused || !running) return;
 
+    // The startup path and the watchdog alarm can both decide a rotation is
+    // overdue in the same worker instance. Without this guard the two async runs
+    // interleave and advance two tabs at once (skipping one).
+    if (rotationInFlight) return;
+    rotationInFlight = true;
+    try {
+        await performRotation();
+    } finally {
+        rotationInFlight = false;
+    }
+}
+
+async function performRotation() {
     const validTabs = await getValidRotationTabs();
 
     if (validTabs.length < 2) {
@@ -242,7 +451,7 @@ async function rotateTabs() {
     } catch (error) {
         console.warn("[Background] Error querying active tabs in rotateTabs:", error);
         if (running && !paused) {
-            chrome.alarms.create('rotate', { delayInMinutes: 0.1 }); // Retry
+            scheduleRotation(5); // Retry shortly
         }
         return;
     }
@@ -284,9 +493,7 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
             // console.warn(`[Background] Error getting tabSettings: ${chrome.runtime.lastError.message}`); // For debugging
             // Potentially try to reschedule with default duration if running
             if (running && !paused) {
-                chrome.alarms.create('rotate', {
-                    when: Date.now() + 10 * 1000
-                });
+                scheduleRotation(10);
             }
             return;
         }
@@ -294,35 +501,27 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
         const configCurrent = tabSettings[getHostKey(tabToActivate.url)];
         const displayDurationCurrent = configCurrent?.displayDuration ?? 10;
 
-        // Hide countdown on previous tab before switching (if interval exists)
-        if (countdownInterval) {
-            // No need to query, background script doesn't know which tab *had* the overlay.
-            // overlay.js on the *new* tab will handle showing its own countdown.
-            // And stopRotation or a new startCountdown will clear old interval.
-        }
-
         chrome.tabs.update(tabToActivate.id, {
             active: true
         }, (activatedTab) => {
             if (chrome.runtime.lastError || !activatedTab) {
                 // console.warn(`[Background] Error activating tab ${tabToActivate.id}: ${chrome.runtime.lastError?.message || 'Unknown error'}`); // For debugging
                 if (running && !paused) {
-                    chrome.alarms.create('rotate', {
-                        when: Date.now() + 10 * 1000
-                    }); // Attempt to reschedule
+                    scheduleRotation(10); // Attempt to reschedule
                 }
                 return;
             }
 
-            // Clear any previous alarms before setting new ones to be safe
-            chrome.alarms.clear('rotate');
-            chrome.alarms.clear('reload');
-            pendingReloadTabId = null; // Ensure it's reset
+            // Drop any pending pre-emptive reload from the previous tab. Note we do
+            // NOT clear the rotate timer separately: scheduleRotation() replaces it
+            // atomically. (The old code called chrome.alarms.clear('rotate') without
+            // awaiting it and then immediately re-created the alarm — the late clear
+            // could delete the new alarm and stall rotation permanently.)
+            cancelReload();
+            currentRotationTabId = activatedTab.id;
 
             if (running && !paused) {
-                chrome.alarms.create('rotate', {
-                    when: Date.now() + displayDurationCurrent * 1000
-                });
+                scheduleRotation(displayDurationCurrent);
             }
 
             const currentIndexInAllValid = allValidTabs.findIndex(t => t.id === activatedTab.id);
@@ -341,10 +540,7 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
                     const configNext = tabSettings[getHostKey(nextPotentialTab.url)];
                     const refreshNextTab = configNext?.refresh ?? false;
                     if (refreshNextTab && displayDurationCurrent > 5 && running && !paused) { // Ensure current tab shows for a bit before reloading next
-                        pendingReloadTabId = nextPotentialTab.id;
-                        chrome.alarms.create('reload', {
-                            when: Date.now() + (displayDurationCurrent - 3) * 1000
-                        }); // Reload 3s before switch
+                        scheduleReload(nextPotentialTab.id, displayDurationCurrent - 3); // Reload 3s before switch
                     }
                 }
             } else if (allValidTabs.length <= 1 && running) {
@@ -372,48 +568,19 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
 }
 
 
-// Listen for alarms
+// Listen for alarms. The only alarm we schedule now is the periodic watchdog:
+// it exists purely to recover the schedule if Chrome terminated the worker (and
+// with it the setTimeout that normally drives rotation).
 chrome.alarms.onAlarm.addListener((alarm) => {
-    // The service worker may have been terminated since the alarm was scheduled,
-    // which resets the in-memory `running`/`paused` globals. Rehydrate them from
-    // session storage before deciding whether to act, otherwise a woken worker
-    // would incorrectly treat an active rotation as stopped and bail out here.
     (async () => {
+        // The worker may have just been started by this alarm, so the in-memory
+        // running/paused/due-time globals are blank until rehydrated.
         await ensureStateLoaded();
-        if (!running) return; // Ignore alarms if not running
 
-        if (alarm.name === 'reload') {
-            if (pendingReloadTabId && !paused) { // Only reload if not paused
-                chrome.tabs.get(pendingReloadTabId, (tabDetails) => {
-                    if (chrome.runtime.lastError || !tabDetails) {
-                        // console.warn(`[Background] Reload: Tab ${pendingReloadTabId} not found or error: ${chrome.runtime.lastError?.message}`); // For debugging
-                        pendingReloadTabId = null;
-                        return;
-                    }
-                    // Check if tab is still part of rotation (included)
-                    chrome.storage.sync.get({
-                        tabSettings: {}
-                    }, (data) => {
-                        const tabSettings = data.tabSettings || {};
-                        const config = tabSettings[getHostKey(tabDetails.url)];
-                        if (config && config.include === true) {
-                            chrome.tabs.reload(pendingReloadTabId).catch(err => {
-                                /* console.warn('Tab reload error:', err) */ });
-                        }
-                        pendingReloadTabId = null; // Clear after attempting reload
-                    });
-                });
-            } else {
-                pendingReloadTabId = null; // Clear if paused or ID was already null
-            }
-        } else if (alarm.name === 'rotate') {
-            // pendingReloadTabId should have been cleared by the reload alarm handler or by new tab activation.
-            // However, as a safeguard:
-            pendingReloadTabId = null;
-            if (!paused) {
-                rotateTabs();
-            }
-        }
+        if (alarm.name !== WATCHDOG_ALARM) return; // Ignore legacy 'rotate'/'reload' alarms
+        if (!running || paused) return;
+
+        restoreTimersAfterWake();
     })();
 });
 
@@ -426,7 +593,11 @@ function startRotation() {
         running = true;
         paused = false;
         stateLoaded = true;
+        nextRotateAt = 0;
+        cancelReload();
         persistRuntimeState();
+        startKeepAlive();
+        ensureWatchdog();
         updateIcon();
         // console.log("[Background] Starting rotation..."); // For debugging
         rotateTabs(); // Initial call to start the cycle
@@ -441,14 +612,14 @@ function stopRotation() {
     running = false;
     paused = false; // Ensure paused is also false
     stateLoaded = true;
+    nextRotateAt = 0;
+    clearRotateTimer();
+    cancelReload();
+    stopKeepAlive();
     persistRuntimeState();
     chrome.alarms.clearAll(() => {}); // Clear all alarms set by this extension
-    pendingReloadTabId = null;
+    countdownEndsAt = 0;
 
-    if (countdownInterval) {
-        clearInterval(countdownInterval);
-        countdownInterval = null;
-    }
     // Send message to hide countdown on the currently active tab
     sendOverlayMessageToActiveTab({
         action: 'hideCountdown'
@@ -461,51 +632,22 @@ function pauseRotation() {
     console.log("[Background] Pausing rotation...");
     if (running && !paused) {
         paused = true;
+
+        // Capture how much of the current tab's time is left, so resuming picks up
+        // where it stopped instead of restarting the tab's full duration.
+        const remaining = nextRotateAt
+            ? Math.max(0, Math.ceil((nextRotateAt - Date.now()) / 1000))
+            : currentTabDuration;
+        pausedRemaining = remaining;
+
+        clearRotateTimer();
+        cancelReload(); // No pending reload while paused
+        stopKeepAlive();
         persistRuntimeState();
-        // console.log("[Background] Pausing rotation..."); // For debugging
-        // Clear specific alarms related to rotation and reload
-        chrome.alarms.clear('rotate');
-        chrome.alarms.clear('reload');
-        pendingReloadTabId = null; // No pending reload when paused
 
-        // Update countdown display to show paused state
-        if (countdownInterval && overlayEnabled) {
-            (async () => {
-                try {
-                    const validTabs = await getValidRotationTabs();
-                    if (validTabs.length === 0) return;
-
-                    const tabs = await chrome.tabs.query({
-                        active: true,
-                        windowId: validTabs[0].windowId
-                    });
-
-                    if (tabs.length > 0 && tabs[0]?.id) {
-                        const activeTab = tabs[0];
-                        const storageData = await chrome.storage.sync.get({ tabSettings: {} });
-                        const tabSettings = storageData.tabSettings || {};
-                        const config = tabSettings[getHostKey(activeTab.url)];
-                        const duration = config?.displayDuration ?? currentTabDuration;
-
-                        let nextTitle = "Næste";
-                        if (validTabs.length > 1) {
-                            const currentIndex = validTabs.findIndex(t => t.id === activeTab.id);
-                            if (currentIndex !== -1) {
-                                const nextIndex = (currentIndex + 1) % validTabs.length;
-                                const nextTab = validTabs[nextIndex];
-                                nextTitle = nextTab ? (nextTab.title || nextTab.url) : "Næste";
-                                if (nextTitle.length > 30) nextTitle = nextTitle.substring(0, 27) + '...';
-                            }
-                        } else {
-                            nextTitle = activeTab.title || activeTab.url;
-                            if (nextTitle.length > 30) nextTitle = nextTitle.substring(0, 27) + '...';
-                        }
-                        // The existing countdownInterval will pick up the 'paused' state in its sendUpdate call
-                    }
-                } catch (error) {
-                    console.warn("[Background] Error updating countdown in pauseRotation:", error);
-                }
-            })();
+        // Freeze the overlay on the remaining seconds and flip the button to ▶.
+        if (overlayEnabled) {
+            sendOverlayMessageToActiveTab(buildCountdownMessage());
         }
         updateIcon();
     }
@@ -516,42 +658,21 @@ function resumeRotation() {
     console.log("[Background] Resuming rotation...");
     if (running && paused) {
         paused = false;
-        persistRuntimeState();
-        // console.log("[Background] Resuming rotation..."); // For debugging
+
+        // Continue the current tab with whatever time was left when it was paused,
+        // rather than restarting its full duration or jumping straight to the next.
+        const remaining = pausedRemaining ?? currentTabDuration;
+        pausedRemaining = null;
+
         updateIcon();
-        // Reactivate the current tab and schedule a fresh cycle for it, so resuming
-        // continues on the current tab rather than immediately jumping to the next.
-        (async () => {
-            try {
-                const validTabs = await getValidRotationTabs();
-                if (validTabs.length === 0) {
-                    rotateTabs();
-                    return;
-                }
 
-                const activeTabs = await chrome.tabs.query({
-                    active: true,
-                    windowId: validTabs[0].windowId
-                });
-
-                const currentActiveTab = activeTabs[0];
-                const tabToResume = currentActiveTab
-                    ? validTabs.find(t => t.id === currentActiveTab.id)
-                    : undefined;
-                console.warn("[Background] resumeRotation...", tabToResume);
-
-                if (tabToResume) {
-                    // Re-arm the alarm + countdown for the current tab (full duration).
-                    activateTabAndScheduleNext(tabToResume, validTabs);
-                } else {
-                    // Current tab is no longer part of rotation; advance normally.
-                    rotateTabs();
-                }
-            } catch (error) {
-                console.warn("[Background] Error in resumeRotation:", error);
-                rotateTabs();
-            }
-        })();
+        if (remaining > 0) {
+            scheduleRotation(remaining);
+            startCountdown(currentNextTitle, remaining);
+        } else {
+            persistRuntimeState();
+            rotateTabs(); // Time was already up; advance immediately.
+        }
     }
 }
 
@@ -614,45 +735,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 loadAllSettings(() => {
                     // Settings reloaded, if rotation is running, it will pick them up on next cycle.
                     // If overlay setting changed, need to potentially hide/show overlay.
-                    if (running && !paused) {
-                        (async () => {
-                            try {
-                                const validTabs = await getValidRotationTabs();
-                                if (validTabs.length === 0) return;
-
-                                const tabs = await chrome.tabs.query({
-                                    active: true,
-                                    windowId: validTabs[0].windowId
-                                });
-
-                                if (tabs.length > 0) {
-                                    const activeTab = tabs[0];
-                                    const tabToUpdate = validTabs.find(t => t.id === activeTab.id);
-                                    if (tabToUpdate) {
-                                        if (!overlayEnabled && countdownInterval) {
-                                            clearInterval(countdownInterval);
-                                            countdownInterval = null;
-                                            sendOverlayMessage(activeTab.id, {
-                                                action: 'hideCountdown'
-                                            });
-                                        } else if (overlayEnabled && running && !paused) {
-                                            const storageData = await chrome.storage.sync.get({ tabSettings: {} });
-                                            const config = storageData.tabSettings[getHostKey(activeTab.url)];
-                                            const duration = config?.displayDuration ?? currentTabDuration;
-                                            const nextTitle = '';
-                                            startCountdown(nextTitle, duration);
-                                        }
-                                    }
-                                }
-                            } catch (error) {
-                                console.warn("[Background] Error updating settings overlay:", error);
-                            }
-                        })();
+                    // Reflect an overlay on/off change immediately. Note we resend the
+                    // existing countdown state rather than calling startCountdown():
+                    // saving settings must not restart the current tab's deadline.
+                    if (running) {
+                        if (!overlayEnabled) {
+                            sendOverlayMessageToActiveTab({ action: 'hideCountdown' });
+                        } else {
+                            resendCountdownState();
+                        }
                     }
                     sendResponse({
                         status: 'settingsUpdated'
                     });
                 });
+                break;
+            case 'requestCountdownState':
+                // A freshly injected overlay (new page load, tab refresh, or
+                // re-injection) asks for the current state, since the background
+                // only pushes it on tab activation. Answer only for the tab the
+                // rotation is currently showing — otherwise every background tab
+                // that loads would paint a stale countdown of its own.
+                if (running && overlayEnabled &&
+                    sender?.tab?.id !== undefined &&
+                    sender.tab.id === currentRotationTabId) {
+                    sendOverlayMessage(sender.tab.id, buildCountdownMessage());
+                }
+                sendResponse({ status: 'countdownStateSent', running, paused });
                 break;
             case 'goToPreviousTab':
             case 'goToNextTab':
@@ -682,17 +791,12 @@ async function handleManualNavigation(action) {
 
     if (wasRunningAndNotPaused) {
         // Clear existing rotation processes
-        chrome.alarms.clear('rotate');
-        chrome.alarms.clear('reload');
-        pendingReloadTabId = null;
-        if (countdownInterval) {
-            clearInterval(countdownInterval);
-            countdownInterval = null;
-            // Immediately hide countdown on current tab before switch
-            sendOverlayMessageToActiveTab({
-                action: 'hideCountdown'
-            });
-        }
+        clearRotateTimer();
+        cancelReload();
+        // Immediately hide countdown on current tab before switch
+        sendOverlayMessageToActiveTab({
+            action: 'hideCountdown'
+        });
     }
 
     const validTabs = await getValidRotationTabs();
@@ -792,6 +896,16 @@ async function handleManualNavigation(action) {
 }
 
 
+// A reload wipes the page (and its overlay). When the tab the rotation is
+// currently showing finishes loading, push the countdown state again so the
+// re-created overlay isn't left blank — this matters for tabs with 'refresh'
+// enabled, which are deliberately reloaded mid-rotation.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status !== 'complete') return;
+    if (!running || tabId !== currentRotationTabId) return;
+    resendCountdownState();
+});
+
 // Listen for removal from tablist
 chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
     if (running) { // Only react if rotation is active
@@ -812,15 +926,20 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
 // service worker is (re)started, so restoring running/paused keeps the icon and
 // any in-flight rotation consistent after the worker was idled and killed.
 ensureStateLoaded().then(() => {
+    // Remove alarms left behind by older versions of this extension, which used
+    // 'rotate'/'reload' alarms as the primary timer.
+    chrome.alarms.clear('rotate');
+    chrome.alarms.clear('reload');
+
     loadAllSettings(() => {
         updateIcon();
-        // Only auto-start if we're genuinely not already running (guards against
-        // re-triggering a fresh rotation every time the worker wakes mid-session).
-        if (startAtStartupEnabled && !running) {
+        if (running) {
+            // The worker was restarted mid-rotation: re-arm the timers from the
+            // persisted due-time instead of leaving the countdown stuck.
+            restoreTimersAfterWake();
+        } else if (startAtStartupEnabled) {
             // console.log("[Background] Initial load: Start at startup enabled. Starting rotation with delay..."); // For debugging
             setTimeout(startRotation, 1500);
-        } else {
-            // console.log("[Background] Initial load: Start at startup disabled or rotation already running."); // For debugging
         }
     });
 });
