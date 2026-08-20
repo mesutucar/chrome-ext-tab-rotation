@@ -10,6 +10,44 @@ let pendingReloadTabId = null;
 let countdownInterval = null;
 let currentTabDuration = 10;
 
+// Tracks whether the persisted running/paused state has been rehydrated after
+// a service-worker restart. MV3 service workers are terminated when idle, which
+// wipes the in-memory globals above; we restore them from chrome.storage.session.
+let stateLoaded = false;
+const RUNTIME_STATE_KEY = 'runtimeState';
+
+// --- Helper: extract the hostname key used for per-tab settings ---
+// Per-tab settings are stored (in options.js) keyed by hostname, e.g. "example.com".
+// Every lookup must use the same key or configuration silently defaults.
+function getHostKey(url) {
+    if (!url) return undefined;
+    return url.split("/")[2];
+}
+
+// --- Persist/restore runtime state so rotation survives service-worker restarts ---
+async function persistRuntimeState() {
+    try {
+        await chrome.storage.session.set({ [RUNTIME_STATE_KEY]: { running, paused } });
+    } catch (error) {
+        console.warn(`[Background] Failed to persist runtime state: ${error?.message || error}`);
+    }
+}
+
+async function ensureStateLoaded() {
+    if (stateLoaded) return;
+    try {
+        const data = await chrome.storage.session.get({
+            [RUNTIME_STATE_KEY]: { running: false, paused: false }
+        });
+        const persisted = data[RUNTIME_STATE_KEY] || { running: false, paused: false };
+        running = !!persisted.running;
+        paused = !!persisted.paused;
+    } catch (error) {
+        console.warn(`[Background] Failed to load runtime state: ${error?.message || error}`);
+    }
+    stateLoaded = true;
+}
+
 // --- Helper: ensure overlay content script is present before messaging ---
 async function sendOverlayMessage(tabId, message) {
     const attemptSend = () => chrome.tabs.sendMessage(tabId, message);
@@ -75,7 +113,7 @@ async function getValidRotationTabs() {
             if (!tab.url || !tab.url.startsWith('https://')) {
                 return false;
             }
-            const config = tabSettings[tab.url.split("/")[2]];
+            const config = tabSettings[getHostKey(tab.url)];
             if (config && config.include === true) {
                 if (tab.url.indexOf("logs.ecospend.com") == -1 && tab.url.indexOf("os.ecospend.com") == -1) {
                     return true;
@@ -253,7 +291,7 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
             return;
         }
         const tabSettings = storageData.tabSettings || {};
-        const configCurrent = tabSettings[tabToActivate.url];
+        const configCurrent = tabSettings[getHostKey(tabToActivate.url)];
         const displayDurationCurrent = configCurrent?.displayDuration ?? 10;
 
         // Hide countdown on previous tab before switching (if interval exists)
@@ -300,7 +338,7 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
                     }
 
                     // Pre-emptive reload logic for the *next* tab
-                    const configNext = tabSettings[nextPotentialTab.url];
+                    const configNext = tabSettings[getHostKey(nextPotentialTab.url)];
                     const refreshNextTab = configNext?.refresh ?? false;
                     if (refreshNextTab && displayDurationCurrent > 5 && running && !paused) { // Ensure current tab shows for a bit before reloading next
                         pendingReloadTabId = nextPotentialTab.id;
@@ -336,40 +374,47 @@ function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
 
 // Listen for alarms
 chrome.alarms.onAlarm.addListener((alarm) => {
-    if (!running) return; // Ignore alarms if not running
+    // The service worker may have been terminated since the alarm was scheduled,
+    // which resets the in-memory `running`/`paused` globals. Rehydrate them from
+    // session storage before deciding whether to act, otherwise a woken worker
+    // would incorrectly treat an active rotation as stopped and bail out here.
+    (async () => {
+        await ensureStateLoaded();
+        if (!running) return; // Ignore alarms if not running
 
-    if (alarm.name === 'reload') {
-        if (pendingReloadTabId && !paused) { // Only reload if not paused
-            chrome.tabs.get(pendingReloadTabId, (tabDetails) => {
-                if (chrome.runtime.lastError || !tabDetails) {
-                    // console.warn(`[Background] Reload: Tab ${pendingReloadTabId} not found or error: ${chrome.runtime.lastError?.message}`); // For debugging
-                    pendingReloadTabId = null;
-                    return;
-                }
-                // Check if tab is still part of rotation (included)
-                chrome.storage.sync.get({
-                    tabSettings: {}
-                }, (data) => {
-                    const tabSettings = data.tabSettings || {};
-                    const config = tabSettings[tabDetails.url];
-                    if (config && config.include === true) {
-                        chrome.tabs.reload(pendingReloadTabId).catch(err => {
-                            /* console.warn('Tab reload error:', err) */ });
+        if (alarm.name === 'reload') {
+            if (pendingReloadTabId && !paused) { // Only reload if not paused
+                chrome.tabs.get(pendingReloadTabId, (tabDetails) => {
+                    if (chrome.runtime.lastError || !tabDetails) {
+                        // console.warn(`[Background] Reload: Tab ${pendingReloadTabId} not found or error: ${chrome.runtime.lastError?.message}`); // For debugging
+                        pendingReloadTabId = null;
+                        return;
                     }
-                    pendingReloadTabId = null; // Clear after attempting reload
+                    // Check if tab is still part of rotation (included)
+                    chrome.storage.sync.get({
+                        tabSettings: {}
+                    }, (data) => {
+                        const tabSettings = data.tabSettings || {};
+                        const config = tabSettings[getHostKey(tabDetails.url)];
+                        if (config && config.include === true) {
+                            chrome.tabs.reload(pendingReloadTabId).catch(err => {
+                                /* console.warn('Tab reload error:', err) */ });
+                        }
+                        pendingReloadTabId = null; // Clear after attempting reload
+                    });
                 });
-            });
-        } else {
-            pendingReloadTabId = null; // Clear if paused or ID was already null
+            } else {
+                pendingReloadTabId = null; // Clear if paused or ID was already null
+            }
+        } else if (alarm.name === 'rotate') {
+            // pendingReloadTabId should have been cleared by the reload alarm handler or by new tab activation.
+            // However, as a safeguard:
+            pendingReloadTabId = null;
+            if (!paused) {
+                rotateTabs();
+            }
         }
-    } else if (alarm.name === 'rotate') {
-        // pendingReloadTabId should have been cleared by the reload alarm handler or by new tab activation.
-        // However, as a safeguard:
-        pendingReloadTabId = null;
-        if (!paused) {
-            rotateTabs();
-        }
-    }
+    })();
 });
 
 
@@ -380,6 +425,8 @@ function startRotation() {
     loadAllSettings(() => { // Ensure settings are fresh
         running = true;
         paused = false;
+        stateLoaded = true;
+        persistRuntimeState();
         updateIcon();
         // console.log("[Background] Starting rotation..."); // For debugging
         rotateTabs(); // Initial call to start the cycle
@@ -393,6 +440,8 @@ function stopRotation() {
     // console.log("[Background] Stopping rotation..."); // For debugging
     running = false;
     paused = false; // Ensure paused is also false
+    stateLoaded = true;
+    persistRuntimeState();
     chrome.alarms.clearAll(() => {}); // Clear all alarms set by this extension
     pendingReloadTabId = null;
 
@@ -412,6 +461,7 @@ function pauseRotation() {
     console.log("[Background] Pausing rotation...");
     if (running && !paused) {
         paused = true;
+        persistRuntimeState();
         // console.log("[Background] Pausing rotation..."); // For debugging
         // Clear specific alarms related to rotation and reload
         chrome.alarms.clear('rotate');
@@ -434,7 +484,7 @@ function pauseRotation() {
                         const activeTab = tabs[0];
                         const storageData = await chrome.storage.sync.get({ tabSettings: {} });
                         const tabSettings = storageData.tabSettings || {};
-                        const config = tabSettings[activeTab.url];
+                        const config = tabSettings[getHostKey(activeTab.url)];
                         const duration = config?.displayDuration ?? currentTabDuration;
 
                         let nextTitle = "Næste";
@@ -466,10 +516,11 @@ function resumeRotation() {
     console.log("[Background] Resuming rotation...");
     if (running && paused) {
         paused = false;
+        persistRuntimeState();
         // console.log("[Background] Resuming rotation..."); // For debugging
         updateIcon();
-        // Instead of directly calling rotateTabs, let's reactivate the current tab's timing
-        // This ensures the *current* tab finishes its duration before moving to the next.
+        // Reactivate the current tab and schedule a fresh cycle for it, so resuming
+        // continues on the current tab rather than immediately jumping to the next.
         (async () => {
             try {
                 const validTabs = await getValidRotationTabs();
@@ -483,25 +534,17 @@ function resumeRotation() {
                     windowId: validTabs[0].windowId
                 });
 
-                if (activeTabs.length > 0) {
-                    const currentActiveTab = activeTabs[0];
-                    const tabToResume = validTabs.find(t => t.id === currentActiveTab.id);
-                    console.warn("[Background] resumeRotation...", tabToResume);
+                const currentActiveTab = activeTabs[0];
+                const tabToResume = currentActiveTab
+                    ? validTabs.find(t => t.id === currentActiveTab.id)
+                    : undefined;
+                console.warn("[Background] resumeRotation...", tabToResume);
 
-                    if (tabToResume) {
-                        const storageData = await chrome.storage.sync.get({ tabSettings: {} });
-                        const tabSettings = storageData.tabSettings || {};
-                        const configCurrent = tabSettings[tabToResume.url];
-                        const displayDurationCurrent = configCurrent?.displayDuration ?? currentTabDuration;
-
-                        chrome.alarms.create('rotate', {
-                            when: Date.now() + (remainingTimeFromCountdownOrFull() * 1000)
-                        });
-                        rotateTabs();
-                    } else {
-                        rotateTabs();
-                    }
+                if (tabToResume) {
+                    // Re-arm the alarm + countdown for the current tab (full duration).
+                    activateTabAndScheduleNext(tabToResume, validTabs);
                 } else {
+                    // Current tab is no longer part of rotation; advance normally.
                     rotateTabs();
                 }
             } catch (error) {
@@ -512,26 +555,14 @@ function resumeRotation() {
     }
 }
 
-// Helper for resume, needs access to 'remainingTime' from startCountdown's scope or similar logic
-// This is illustrative and would require refactoring startCountdown or better state sharing
-function remainingTimeFromCountdownOrFull() {
-    // This is a placeholder for the complex logic of getting remaining time
-    // For now, we assume `currentTabDuration` is a good enough proxy or `rotateTabs` handles it.
-    // A more robust solution would fetch `remainingTime` from where `countdownInterval` stores/uses it.
-    // Given `startCountdown`'s structure, `remainingTime` is local to its execution.
-    // `currentTabDuration` is the total duration of the tab when it started.
-    // When resuming, the 'rotate' alarm should be set based on the time *actually left*.
-    // If interval is running, it has the time. If not, it's full duration.
-    // This is complex to get right without direct access to remainingTime in `countdownInterval`.
-    // So, when resuming, the existing `rotateTabs()` call is safer as it resets the tab's cycle.
-    return currentTabDuration;
-}
-
 
 // Listen for messages from popup or overlay
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Make the listener async to allow await within switch cases if needed for sendResponse
     (async () => {
+        // The worker may have just been woken by this message with stale in-memory
+        // state; rehydrate before acting so stop/pause/status reflect reality.
+        await ensureStateLoaded();
         switch (message.action) {
             case 'start':
                 startRotation();
@@ -606,7 +637,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                                             });
                                         } else if (overlayEnabled && running && !paused) {
                                             const storageData = await chrome.storage.sync.get({ tabSettings: {} });
-                                            const config = storageData.tabSettings[activeTab.url];
+                                            const config = storageData.tabSettings[getHostKey(activeTab.url)];
                                             const duration = config?.displayDuration ?? currentTabDuration;
                                             const nextTitle = '';
                                             startCountdown(nextTitle, duration);
@@ -776,15 +807,22 @@ chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
 });
 
 
-// Load settings at start, and also check if rotation should start automatically
-loadAllSettings(() => {
-    updateIcon();
-    if (startAtStartupEnabled && !running) {
-        // console.log("[Background] Initial load: Start at startup enabled. Starting rotation with delay..."); // For debugging
-        setTimeout(startRotation, 1500);
-    } else {
-        // console.log("[Background] Initial load: Start at startup disabled or rotation already running."); // For debugging
-    }
+// Load settings at start, and also check if rotation should start automatically.
+// Also rehydrate runtime state: this top-level code runs every time the MV3
+// service worker is (re)started, so restoring running/paused keeps the icon and
+// any in-flight rotation consistent after the worker was idled and killed.
+ensureStateLoaded().then(() => {
+    loadAllSettings(() => {
+        updateIcon();
+        // Only auto-start if we're genuinely not already running (guards against
+        // re-triggering a fresh rotation every time the worker wakes mid-session).
+        if (startAtStartupEnabled && !running) {
+            // console.log("[Background] Initial load: Start at startup enabled. Starting rotation with delay..."); // For debugging
+            setTimeout(startRotation, 1500);
+        } else {
+            // console.log("[Background] Initial load: Start at startup disabled or rotation already running."); // For debugging
+        }
+    });
 });
 
 // Listener specifically for browser startup
@@ -803,12 +841,15 @@ chrome.runtime.onStartup.addListener(() => {
 
 
 // Listen for clicks on the extension icon
-chrome.action.onClicked.addListener((tab) => {
-    if (running) {
-        // console.log("[Background] Icon clicked: Stopping rotation."); // For debugging
-        stopRotation();
-    } else {
-        // console.log("[Background] Icon clicked: Starting rotation."); // For debugging
-        startRotation();
-    }
+chrome.action.onClicked.addListener(() => {
+    // Rehydrate first so a freshly-woken worker toggles based on the real state.
+    ensureStateLoaded().then(() => {
+        if (running) {
+            // console.log("[Background] Icon clicked: Stopping rotation."); // For debugging
+            stopRotation();
+        } else {
+            // console.log("[Background] Icon clicked: Starting rotation."); // For debugging
+            startRotation();
+        }
+    });
 });

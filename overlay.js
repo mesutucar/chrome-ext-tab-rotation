@@ -7,6 +7,39 @@ let nextArrow = null;
 let countdownText = null;
 let pauseResumeButton = null;
 
+// Local countdown state. The background service worker (MV3) can be terminated
+// while idle, which stops the per-second updates it sends. To keep the visible
+// countdown moving, the overlay runs its own local ticker: each incoming
+// updateCountdown message resyncs these values, and the local ticker fills the
+// gaps in between (so the number never appears frozen).
+let localRemaining = 0;
+let localTitle = '';
+let localPaused = false;
+let localTicker = null;
+
+function renderCountdown() {
+    if (!countdownText) return;
+    const title = localTitle || 'Next Tab';
+    countdownText.textContent = `Next: ${title} - ${Math.max(0, localRemaining)}s`;
+}
+
+function startLocalTicker() {
+    if (localTicker) clearInterval(localTicker);
+    localTicker = setInterval(() => {
+        if (!localPaused && localRemaining > 0) {
+            localRemaining--;
+        }
+        renderCountdown();
+    }, 1000);
+}
+
+function stopLocalTicker() {
+    if (localTicker) {
+        clearInterval(localTicker);
+        localTicker = null;
+    }
+}
+
 // Function to create overlay, if it is not existing
 function ensureOverlayExists() {
     console.log("[Overlay] Ensuring overlay exists...");
@@ -136,10 +169,12 @@ chrome.runtime.onMessage.addListener((message) => {
     // Message received log removed
 
     if (message.action === 'updateCountdown') {
-        const title = message.nextTabTitle || 'Next Tab';
-        countdownText.textContent = `Next: ${title} - ${message.timeRemaining}s`;
+        // Resync local state to the authoritative value from the background.
+        localTitle = message.nextTabTitle || 'Next Tab';
+        localRemaining = typeof message.timeRemaining === 'number' ? message.timeRemaining : localRemaining;
+        localPaused = !!message.isPaused;
 
-        if (message.isPaused) {
+        if (localPaused) {
             pauseResumeButton.textContent = '▶';
             pauseResumeButton.title = 'Resume rotation';
         } else {
@@ -147,10 +182,14 @@ chrome.runtime.onMessage.addListener((message) => {
             pauseResumeButton.title = 'Pause rotation';
         }
 
+        renderCountdown();
+        startLocalTicker(); // Keep counting even if the background stops sending.
+
         countdownOverlay.style.visibility = 'visible';
         countdownOverlay.style.opacity = '1';
         console.log("[Overlay] Countdown updated.");
     } else if (message.action === 'hideCountdown') {
+        stopLocalTicker();
         countdownOverlay.style.opacity = '0';
         setTimeout(() => {
             if (countdownOverlay.style.opacity === '0') {
