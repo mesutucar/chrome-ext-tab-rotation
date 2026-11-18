@@ -303,12 +303,15 @@ async function getValidRotationTabs() {
             }
             const config = tabSettings[getHostKey(tab.url)];
             if (config && config.include === true) {
-                if (tab.url.indexOf("logs.ecospend.com") == -1 && tab.url.indexOf("os.ecospend.com") == -1) {
-                    return true;
+                if (tab.url.indexOf("logs.ecospend.com") != -1 || tab.url.indexOf("os.ecospend.com") != -1) {
+                    // ecospend logs: only dashboard pages are rotated
+                    return tab.url.indexOf("_dashboards/app/dashboards") != -1;
                 }
-                else if (tab.url.indexOf("_dashboards/app/dashboards") != -1) { // this is ecospend dashboard url and it is dashboard
-                    return true;
+                if (tab.url.indexOf("grafana.apps.int.infra.ecospend.cloud") != -1) {
+                    // ecospend grafana: only the PIS & AIS submissions dashboard is rotated
+                    return tab.url.indexOf("/d/pis-ais-all-envs/pis-and-ais-submissions") != -1;
                 }
+                return true;
             }
             return false;
         });
