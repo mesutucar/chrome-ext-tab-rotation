@@ -1,6 +1,6 @@
-// background.js 
+// background.js
 
-// Globale variabler
+// Global state
 let fullscreenEnabled = false;
 let overlayEnabled = true;
 let startAtStartupEnabled = false;
@@ -32,7 +32,8 @@ let nextRotateAt = 0;          // absolute ms timestamp the next rotation is due
 let reloadAt = 0;              // absolute ms timestamp the pending reload is due
 let pausedRemaining = null;    // seconds left on the current tab when paused
 let rotationInFlight = false;  // guards against overlapping rotateTabs() runs
-let currentNextTitle = 'Næste';
+let startPending = false;      // guards against a double start while settings load
+let currentNextTitle = 'Next';
 let currentRotationTabId = null; // tab the overlay/countdown currently belongs to
 
 const WATCHDOG_ALARM = 'watchdog';
@@ -44,6 +45,33 @@ const WATCHDOG_PERIOD_MINUTES = 0.5; // 30s — the shortest period Chrome honou
 function getHostKey(url) {
     if (!url) return undefined;
     return url.split("/")[2];
+}
+
+// --- Path restrictions ---------------------------------------------------
+// Some hosts serve many pages but only specific ones belong in the rotation.
+// For a host listed here, a tab is rotated only if its path matches.
+const PATH_RESTRICTED_HOSTS = {
+    // ecospend OpenSearch: dashboards only
+    'logs.ecospend.com': path => path.includes('_dashboards/app/dashboards'),
+    'os.ecospend.com': path => path.includes('_dashboards/app/dashboards'),
+    // ecospend Grafana: the PIS & AIS submissions dashboard only
+    'grafana.apps.int.infra.ecospend.cloud': path => path.includes('/d/pis-ais-all-envs/pis-and-ais-submissions'),
+};
+
+// Single source of truth for "does this URL belong in the rotation?".
+function isRotationEligible(url, tabSettings) {
+    if (!url || !url.startsWith('https://')) return false;
+    const config = tabSettings[getHostKey(url)];
+    if (!config || config.include !== true) return false;
+
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch (error) {
+        return false;
+    }
+    const pathRule = PATH_RESTRICTED_HOSTS[parsed.hostname];
+    return pathRule ? pathRule(parsed.pathname) : true;
 }
 
 // --- Persist/restore runtime state so rotation survives service-worker restarts ---
@@ -81,7 +109,7 @@ async function ensureStateLoaded() {
             countdownEndsAt = persisted.countdownEndsAt || 0;
             pendingReloadTabId = persisted.pendingReloadTabId ?? null;
             currentTabDuration = persisted.currentTabDuration ?? 10;
-            currentNextTitle = persisted.currentNextTitle || 'Næste';
+            currentNextTitle = persisted.currentNextTitle || 'Next';
             currentRotationTabId = persisted.currentRotationTabId ?? null;
         }
     } catch (error) {
@@ -181,10 +209,10 @@ async function performPendingReload() {
     const tabId = pendingReloadTabId;
     try {
         const tabDetails = await chrome.tabs.get(tabId);
-        // Only reload if the tab is still part of the rotation.
+        // Only reload if the tab is still part of the rotation (it may have been
+        // navigated to a non-rotated page on the same host since scheduling).
         const data = await chrome.storage.sync.get({ tabSettings: {} });
-        const config = (data.tabSettings || {})[getHostKey(tabDetails.url)];
-        if (config && config.include === true) {
+        if (isRotationEligible(tabDetails.url, data.tabSettings || {})) {
             await chrome.tabs.reload(tabId);
         }
     } catch (error) {
@@ -262,15 +290,7 @@ async function sendOverlayMessageToActiveTab(message) {
             }
         }
 
-        const validTabs = await getValidRotationTabs();
-        const windowId = validTabs.length > 0 ? validTabs[0].windowId : undefined;
-
-        const queryParams = { active: true };
-        if (windowId !== undefined) {
-            queryParams.windowId = windowId;
-        }
-
-        const tabs = await chrome.tabs.query(queryParams);
+        const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const targetTab = tabs.find(tab => typeof tab.id === 'number');
         if (targetTab?.id !== undefined) {
             await sendOverlayMessage(targetTab.id, message);
@@ -282,51 +302,57 @@ async function sendOverlayMessageToActiveTab(message) {
 
 // --- Help function to get valid, included tabs ---
 async function getValidRotationTabs() {
-    // Intentionally simplified error handling for production
     try {
-        // const tabs = await chrome.tabs.query({
-        //     // currentWindow: true
-        //     currentWindow: false // Consider all windows for rotation
-        // });
-        const tabs = await chrome.tabs.query({}); // Get all tabs across all windows
-        const settingsData = await chrome.storage.sync.get({
-            tabSettings: {}
-        });
+        const tabs = await chrome.tabs.query({}); // All tabs across all windows
+        const settingsData = await chrome.storage.sync.get({ tabSettings: {} });
         const tabSettings = settingsData.tabSettings || {};
-
-        console.log("[Background] tabs:", tabs);
-
-        const validTabs = tabs.filter(tab => {
-            // if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('about:')) {
-            if (!tab.url || !tab.url.startsWith('https://')) {
-                return false;
-            }
-            const config = tabSettings[getHostKey(tab.url)];
-            if (config && config.include === true) {
-                if (tab.url.indexOf("logs.ecospend.com") != -1 || tab.url.indexOf("os.ecospend.com") != -1) {
-                    // ecospend logs: only dashboard pages are rotated
-                    return tab.url.indexOf("_dashboards/app/dashboards") != -1;
-                }
-                if (tab.url.indexOf("grafana.apps.int.infra.ecospend.cloud") != -1) {
-                    // ecospend grafana: only the PIS & AIS submissions dashboard is rotated
-                    return tab.url.indexOf("/d/pis-ais-all-envs/pis-and-ais-submissions") != -1;
-                }
-                return true;
-            }
-            return false;
-        });
-        console.log("[Background] Valid tabs for rotation:", validTabs); // Log valid tabs for debugging
-        return validTabs;
+        return tabs.filter(tab => isRotationEligible(tab.url, tabSettings));
     } catch (error) {
-        console.warn("[Background] Error when fetching valid tabs:", error); // Log warning instead of error for less noise
+        console.warn("[Background] Error when fetching valid tabs:", error);
         return [];
     }
+}
+
+// Index (in validTabs) of the tab the rotation is currently on, or -1.
+//
+// The rotation's own cursor (currentRotationTabId) is authoritative. Looking only
+// at "the active tab of the first tab's window" breaks with several windows: once
+// the rotation moves to another window, that first window's active tab never
+// changes, so the same "next" tab gets picked forever.
+//
+// preferredTabId lets a caller name the tab explicitly (e.g. the tab whose overlay
+// button was clicked).
+async function findCurrentRotationIndex(validTabs, preferredTabId = null) {
+    if (preferredTabId !== null) {
+        const idx = validTabs.findIndex(t => t.id === preferredTabId);
+        if (idx !== -1) return idx;
+    }
+
+    const current = validTabs.find(t => t.id === currentRotationTabId);
+    if (current) {
+        // If the user switched to another rotated tab by hand in the same window,
+        // continue from the tab they are looking at.
+        const activeInWindow = validTabs.find(t => t.windowId === current.windowId && t.active);
+        return validTabs.indexOf(activeInWindow ?? current);
+    }
+
+    // No cursor yet (first run, or the tab was closed): start from what the user sees.
+    try {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        if (active) return validTabs.findIndex(t => t.id === active.id);
+    } catch (error) {
+        console.warn("[Background] Error querying active tab:", error);
+    }
+    return -1;
+}
+
+function truncateTitle(title) {
+    return title.length > 30 ? title.substring(0, 27) + '...' : title;
 }
 
 
 // Read global settings
 function loadAllSettings(callback) {
-    console.log("[Background] Loading all settings...");
     chrome.storage.sync.get({
         fullscreenEnabled: false,
         overlayEnabled: true,
@@ -349,18 +375,11 @@ function loadAllSettings(callback) {
 
 // Update icon based on state
 function updateIcon() {
-    console.log("[Background] Updating icon...");
-    let iconPath = "red.png"; // Default to red
+    let iconPath = "red.png"; // Stopped
     if (running) {
         iconPath = paused ? "yellow.png" : "green.png";
     }
-    chrome.action.setIcon({
-        path: iconPath
-    }, () => {
-        if (chrome.runtime.lastError) {
-            // console.warn(`[Background] updateIcon Error: ${chrome.runtime.lastError.message}`); // Optional: for debugging
-        }
-    });
+    chrome.action.setIcon({ path: iconPath }, () => void chrome.runtime.lastError);
 }
 
 // Start count-down in overlay.
@@ -372,17 +391,17 @@ function updateIcon() {
 // One authoritative deadline also means the display survives the service worker
 // being terminated, and costs one message per tab instead of one per second.
 function startCountdown(nextTitle, duration) {
-    console.log("[Background] Starting countdown:", nextTitle, duration);
+    // Never paint a countdown once rotation has been stopped (e.g. a manual
+    // navigation that left fewer than two tabs).
+    if (!running) return;
+
     currentTabDuration = duration; // Store the duration for the current tab
-    currentNextTitle = nextTitle || 'Næste'; // Remembered so a woken worker can resync
+    currentNextTitle = nextTitle || 'Next'; // Remembered so a woken worker can resync
     countdownEndsAt = Date.now() + duration * 1000;
     persistRuntimeState();
 
     if (!overlayEnabled) {
-        console.warn("[Background] Overlay is disabled. Countdown will not be shown.");
-        sendOverlayMessageToActiveTab({
-            action: 'hideCountdown'
-        });
+        sendOverlayMessageToActiveTab({ action: 'hideCountdown' });
         return;
     }
 
@@ -396,14 +415,14 @@ function buildCountdownMessage() {
         return {
             action: 'updateCountdown',
             pausedSeconds: pausedRemaining ?? currentTabDuration,
-            nextTabTitle: currentNextTitle || 'Næste',
+            nextTabTitle: currentNextTitle || 'Next',
             isPaused: true
         };
     }
     return {
         action: 'updateCountdown',
         endsAt: countdownEndsAt,
-        nextTabTitle: currentNextTitle || 'Næste',
+        nextTabTitle: currentNextTitle || 'Next',
         isPaused: false
     };
 }
@@ -415,9 +434,8 @@ function resendCountdownState() {
     sendOverlayMessageToActiveTab(buildCountdownMessage());
 }
 
-// Function to rotate between tabs - NOW USING getValidRotationTabs
+// Advance the rotation to the next tab.
 async function rotateTabs() {
-    console.log("[Background] Rotating tabs...");
     if (paused || !running) return;
 
     // The startup path and the watchdog alarm can both decide a rotation is
@@ -436,138 +454,84 @@ async function performRotation() {
     const validTabs = await getValidRotationTabs();
 
     if (validTabs.length < 2) {
-        // console.log("[Background] Less than 2 valid tabs. Stopping rotation."); // For debugging
+        console.log("[Background] Fewer than 2 tabs in rotation; stopping.");
         stopRotation();
         return;
     }
 
-    // Get the window ID of the first valid tab to ensure we query the correct window
-    const targetWindowId = validTabs[0].windowId;
+    const currentValidIndex = await findCurrentRotationIndex(validTabs);
+    // Not in the list (first run, or the current tab left the rotation): start at the first tab.
+    const nextIndex = currentValidIndex === -1 ? 0 : (currentValidIndex + 1) % validTabs.length;
 
-    // Use promises instead of callbacks for consistency
-    let activeTabs;
-    try {
-        activeTabs = await chrome.tabs.query({
-            active: true,
-            windowId: targetWindowId
-        });
-    } catch (error) {
-        console.warn("[Background] Error querying active tabs in rotateTabs:", error);
-        if (running && !paused) {
-            scheduleRotation(5); // Retry shortly
-        }
-        return;
-    }
-
-    console.warn("[Background] Active tabs:", activeTabs);
-
-    let currentValidIndex = -1;
-    if (activeTabs && activeTabs.length > 0 && activeTabs[0].url) {
-        currentValidIndex = validTabs.findIndex(tab => tab.id === activeTabs[0].id);
-    }
-
-    console.warn("[Background] Current active tab index in validTabs:", currentValidIndex);
-
-    let nextIndex;
-    if (currentValidIndex === -1) { // If current tab is not in the list (e.g., new tab or first run)
-        nextIndex = 0; // Start with the first valid tab
-    } else {
-        nextIndex = (currentValidIndex + 1) % validTabs.length;
-    }
-
-    const nextTab = validTabs[nextIndex];
-
-    if (!nextTab) {
-        // console.warn("[Background] Could not find next valid tab in rotateTabs. Stopping."); // For debugging
-        stopRotation();
-        return;
-    }
-
-    activateTabAndScheduleNext(nextTab, validTabs);
+    await activateTabAndScheduleNext(validTabs[nextIndex], validTabs);
 }
 
-// Help function to activate a tab and plan next rotation/refresh
-function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
-    console.log("[Background] Activating tab:", tabToActivate.title, tabToActivate);
-    chrome.storage.sync.get({
-        tabSettings: {}
-    }, (storageData) => {
-        if (chrome.runtime.lastError) {
-            // console.warn(`[Background] Error getting tabSettings: ${chrome.runtime.lastError.message}`); // For debugging
-            // Potentially try to reschedule with default duration if running
-            if (running && !paused) {
-                scheduleRotation(10);
-            }
-            return;
+// Activate a tab, make it the rotation's current tab, and plan the next
+// rotation/refresh. While paused, the tab becomes current but stays frozen on
+// its full duration so resuming gives it its whole display time.
+async function activateTabAndScheduleNext(tabToActivate, allValidTabs) {
+    let tabSettings;
+    try {
+        const storageData = await chrome.storage.sync.get({ tabSettings: {} });
+        tabSettings = storageData.tabSettings || {};
+    } catch (error) {
+        console.warn(`[Background] Error reading tab settings: ${error?.message || error}`);
+        if (running && !paused) scheduleRotation(10);
+        return;
+    }
+    const displayDurationCurrent = tabSettings[getHostKey(tabToActivate.url)]?.displayDuration ?? 10;
+
+    let activatedTab;
+    try {
+        activatedTab = await chrome.tabs.update(tabToActivate.id, { active: true });
+    } catch (error) {
+        console.warn(`[Background] Error activating tab ${tabToActivate.id}: ${error?.message || error}`);
+    }
+    if (!activatedTab) {
+        if (running && !paused) scheduleRotation(10); // Attempt to recover
+        return;
+    }
+
+    // Rotation may have been stopped while we were switching.
+    if (!running) return;
+
+    // Drop any pending pre-emptive reload from the previous tab. Note we do
+    // NOT clear the rotate timer separately: scheduleRotation() replaces it
+    // atomically.
+    cancelReload();
+    currentRotationTabId = activatedTab.id;
+
+    if (paused) {
+        pausedRemaining = displayDurationCurrent;
+    } else {
+        scheduleRotation(displayDurationCurrent);
+    }
+
+    const currentIndexInAllValid = allValidTabs.findIndex(t => t.id === activatedTab.id);
+    let nextUpTitle = 'Next';
+
+    if (currentIndexInAllValid !== -1 && allValidTabs.length > 1) {
+        const nextPotentialTab = allValidTabs[(currentIndexInAllValid + 1) % allValidTabs.length];
+        nextUpTitle = truncateTitle(nextPotentialTab.title || nextPotentialTab.url);
+
+        // Pre-emptive reload of the *next* tab, 3s before the switch, provided the
+        // current tab is shown long enough for that to make sense.
+        const refreshNextTab = tabSettings[getHostKey(nextPotentialTab.url)]?.refresh ?? false;
+        if (refreshNextTab && displayDurationCurrent > 5 && !paused) {
+            scheduleReload(nextPotentialTab.id, displayDurationCurrent - 3);
         }
-        const tabSettings = storageData.tabSettings || {};
-        const configCurrent = tabSettings[getHostKey(tabToActivate.url)];
-        const displayDurationCurrent = configCurrent?.displayDuration ?? 10;
+    } else if (allValidTabs.length <= 1) {
+        // Only one tab left: it won't rotate, so "next" is itself.
+        nextUpTitle = truncateTitle(activatedTab.title || activatedTab.url);
+    }
 
-        chrome.tabs.update(tabToActivate.id, {
-            active: true
-        }, (activatedTab) => {
-            if (chrome.runtime.lastError || !activatedTab) {
-                // console.warn(`[Background] Error activating tab ${tabToActivate.id}: ${chrome.runtime.lastError?.message || 'Unknown error'}`); // For debugging
-                if (running && !paused) {
-                    scheduleRotation(10); // Attempt to reschedule
-                }
-                return;
-            }
+    startCountdown(nextUpTitle, displayDurationCurrent);
 
-            // Drop any pending pre-emptive reload from the previous tab. Note we do
-            // NOT clear the rotate timer separately: scheduleRotation() replaces it
-            // atomically. (The old code called chrome.alarms.clear('rotate') without
-            // awaiting it and then immediately re-created the alarm — the late clear
-            // could delete the new alarm and stall rotation permanently.)
-            cancelReload();
-            currentRotationTabId = activatedTab.id;
-
-            if (running && !paused) {
-                scheduleRotation(displayDurationCurrent);
-            }
-
-            const currentIndexInAllValid = allValidTabs.findIndex(t => t.id === activatedTab.id);
-            let nextUpTitle = "Næste";
-
-            if (currentIndexInAllValid !== -1 && allValidTabs.length > 1) {
-                const nextPotentialIndex = (currentIndexInAllValid + 1) % allValidTabs.length;
-                const nextPotentialTab = allValidTabs[nextPotentialIndex];
-                if (nextPotentialTab) {
-                    nextUpTitle = nextPotentialTab.title || nextPotentialTab.url;
-                    if (nextUpTitle.length > 30) {
-                        nextUpTitle = nextUpTitle.substring(0, 27) + '...';
-                    }
-
-                    // Pre-emptive reload logic for the *next* tab
-                    const configNext = tabSettings[getHostKey(nextPotentialTab.url)];
-                    const refreshNextTab = configNext?.refresh ?? false;
-                    if (refreshNextTab && displayDurationCurrent > 5 && running && !paused) { // Ensure current tab shows for a bit before reloading next
-                        scheduleReload(nextPotentialTab.id, displayDurationCurrent - 3); // Reload 3s before switch
-                    }
-                }
-            } else if (allValidTabs.length <= 1 && running) {
-                // If only one tab is left in rotation, it won't rotate, so indicate it will loop or stop.
-                nextUpTitle = activatedTab.title || activatedTab.url; // Points to itself or can be "Sidste faneblad"
-                if (nextUpTitle.length > 30) nextUpTitle = nextUpTitle.substring(0, 27) + '...';
-            }
-
-            startCountdown(nextUpTitle, displayDurationCurrent);
-
-            if (fullscreenEnabled) {
-                chrome.windows.get(activatedTab.windowId, (win) => {
-                    if (win && !chrome.runtime.lastError) {
-                        chrome.windows.update(win.id, {
-                            state: "fullscreen"
-                        }).catch(err => {
-                            /* console.warn('Fullscreen update error:', err) */ });
-                    } else if (chrome.runtime.lastError) {
-                        // console.warn(`[Background] Error getting window ${activatedTab.windowId}: ${chrome.runtime.lastError.message}`); // For debugging
-                    }
-                });
-            }
+    if (fullscreenEnabled) {
+        chrome.windows.update(activatedTab.windowId, { state: "fullscreen" }).catch(error => {
+            console.warn(`[Background] Fullscreen update failed: ${error?.message || error}`);
         });
-    });
+    }
 }
 
 
@@ -591,8 +555,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Start rotation
 function startRotation() {
     console.log("[Background] Starting rotation...");
-    if (running) return;
+    // `running` only flips once settings have loaded, so a second start in the
+    // meantime (double click, startup + onStartup) must be caught separately.
+    if (running || startPending) return;
+    startPending = true;
     loadAllSettings(() => { // Ensure settings are fresh
+        startPending = false;
+        if (running) return;
         running = true;
         paused = false;
         stateLoaded = true;
@@ -602,7 +571,6 @@ function startRotation() {
         startKeepAlive();
         ensureWatchdog();
         updateIcon();
-        // console.log("[Background] Starting rotation..."); // For debugging
         rotateTabs(); // Initial call to start the cycle
     });
 }
@@ -611,7 +579,6 @@ function startRotation() {
 function stopRotation() {
     console.log("[Background] Stopping rotation...");
     if (!running) return;
-    // console.log("[Background] Stopping rotation..."); // For debugging
     running = false;
     paused = false; // Ensure paused is also false
     stateLoaded = true;
@@ -768,15 +735,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 break;
             case 'goToPreviousTab':
             case 'goToNextTab':
-                await handleManualNavigation(message.action);
-                // sendResponse can be tricky here if handleManualNavigation itself sends responses or takes long
+                await handleManualNavigation(message.action, sender?.tab?.id ?? null);
                 sendResponse({
                     status: 'manual_nav_initiated',
                     action: message.action
                 });
                 break;
             default:
-                // console.warn("[Background] Received unknown message action:", message.action); // For debugging
                 sendResponse({
                     status: 'unknown_action'
                 });
@@ -787,114 +752,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true; // Keep true for potential async sendResponse
 });
 
-// --- Function for manual navigation (async) ---
-async function handleManualNavigation(action) {
-    console.log("[Background] Manual navigation action:", action);
-    const wasRunningAndNotPaused = running && !paused;
-
-    if (wasRunningAndNotPaused) {
-        // Clear existing rotation processes
-        clearRotateTimer();
-        cancelReload();
-        // Immediately hide countdown on current tab before switch
-        sendOverlayMessageToActiveTab({
-            action: 'hideCountdown'
-        });
+// --- Manual navigation (overlay ⏮ / ⏭) ---
+// sourceTabId is the tab whose overlay button was clicked, i.e. the tab the user
+// is looking at; it is the most reliable "current" position.
+async function handleManualNavigation(action, sourceTabId = null) {
+    // Share the rotation's in-flight guard so a click landing mid-rotation can't
+    // advance two tabs at once.
+    if (rotationInFlight) return;
+    rotationInFlight = true;
+    try {
+        await performManualNavigation(action, sourceTabId);
+    } finally {
+        rotationInFlight = false;
     }
+}
 
+async function performManualNavigation(action, sourceTabId) {
     const validTabs = await getValidRotationTabs();
     if (validTabs.length === 0) {
-        // console.log("[Background] Manual Nav: No valid tabs to navigate to."); // For debugging
-        if (wasRunningAndNotPaused) stopRotation(); // Stop if it was running with no tabs left
+        if (running) stopRotation();
         return;
     }
+    // Navigation still works with a single tab, but rotation itself can't continue.
+    if (validTabs.length < 2 && running) stopRotation();
 
-    if (validTabs.length < 2 && wasRunningAndNotPaused) {
-        // If rotation was active but now there's less than 2 tabs, stop it.
-        // console.log("[Background] Manual Nav: Less than 2 valid tabs, stopping rotation."); // For debugging
-        stopRotation();
-    }
-    // Navigation can still proceed if there's at least one tab, even if rotation stops.
-
-    // Get the window ID of the first valid tab
-    const targetWindowId = validTabs.length > 0 ? validTabs[0].windowId : undefined;
-
-    let activeTabs = [];
-    try {
-        activeTabs = await chrome.tabs.query({
-            active: true,
-            windowId: targetWindowId
-        });
-    } catch (error) {
-        console.warn("[Background] Error querying active tabs in handleManualNavigation:", error);
-        activeTabs = [];
-    }
-
-    if (!activeTabs || activeTabs.length === 0) {
-        // console.log("[Background] Manual Nav: No active tab found."); // For debugging
-        if (wasRunningAndNotPaused && validTabs.length > 0) activateTabAndScheduleNext(validTabs[0], validTabs); // Try to start with first valid
-        return;
-    }
-
-    const currentActiveTab = activeTabs[0];
-    let currentValidIndex = validTabs.findIndex(tab => tab.id === currentActiveTab.id);
-
-    if (currentValidIndex === -1 && validTabs.length > 0) {
-        currentValidIndex = (action === 'goToPreviousTab') ? 0 : validTabs.length - 1;
-    }
-
+    const count = validTabs.length;
+    const currentIndex = await findCurrentRotationIndex(validTabs, sourceTabId);
     let newIndex;
-    if (validTabs.length === 1) {
-        newIndex = 0;
-    } else if (currentValidIndex === -1) {
-        newIndex = (action === 'goToPreviousTab') ? validTabs.length - 1 : 0;
+    if (currentIndex === -1) {
+        newIndex = action === 'goToPreviousTab' ? count - 1 : 0;
+    } else if (action === 'goToPreviousTab') {
+        newIndex = (currentIndex - 1 + count) % count;
     } else {
-        if (action === 'goToPreviousTab') {
-            newIndex = (currentValidIndex - 1 + validTabs.length) % validTabs.length;
-        } else { // goToNextTab
-            newIndex = (currentValidIndex + 1) % validTabs.length;
-        }
+        newIndex = (currentIndex + 1) % count;
     }
+    const target = validTabs[newIndex];
 
-    const newTabToActivate = validTabs[newIndex];
-    if (!newTabToActivate) {
-        // console.warn("[Background] Manual Nav: Could not determine new tab to activate."); // For debugging
+    if (running) {
+        // Running or paused: the target becomes the rotation's current tab. When
+        // paused it stays paused, frozen on the new tab's full duration.
+        clearRotateTimer();
+        cancelReload();
+        sendOverlayMessageToActiveTab({ action: 'hideCountdown' });
+        await activateTabAndScheduleNext(target, validTabs);
         return;
     }
 
-    const activatedTab = await new Promise((resolve, reject) => {
-        chrome.tabs.update(newTabToActivate.id, {
-            active: true
-        }, (updatedTab) => {
-            if (chrome.runtime.lastError) {
-                reject(new Error(chrome.runtime.lastError.message));
-            } else if (!updatedTab) {
-                reject(new Error("Kunne ikke aktivere faneblad. Intet fanebladsobjekt returneret."));
-            } else {
-                resolve(updatedTab);
-            }
-        });
-    }).catch(error => {
-        console.warn(`[Background] Fejl ved aktivering af faneblad ${newTabToActivate.id} i manuel navigation: ${error.message}`);
-        if (wasRunningAndNotPaused) {
-            setTimeout(rotateTabs, 1000); // Try to recover by restarting rotation
-        }
-        return null;
-    });
-
-    if (!activatedTab) return;
-
-    if (wasRunningAndNotPaused) {
-        const currentValidTabs = await getValidRotationTabs(); // Re-fetch, list might have changed
-        const newlyActivatedTabInList = currentValidTabs.find(t => t.id === newTabToActivate.id);
-
-        if (newlyActivatedTabInList) {
-            // console.log(`[Background] Manual Nav: Activating tab ${newlyActivatedTabInList.id} and scheduling next.`); // For debugging
-            activateTabAndScheduleNext(newlyActivatedTabInList, currentValidTabs);
-        } else {
-            // console.warn("[Background] Manual Nav: Newly activated tab not found in valid list. Restarting rotation."); // For debugging
-            rotateTabs();
-        }
+    // Rotation stopped: just switch tabs.
+    try {
+        await chrome.tabs.update(target.id, { active: true });
+    } catch (error) {
+        console.warn(`[Background] Error activating tab ${target.id} during manual navigation: ${error?.message || error}`);
     }
 }
 
@@ -903,23 +811,23 @@ async function handleManualNavigation(action) {
 // currently showing finishes loading, push the countdown state again so the
 // re-created overlay isn't left blank — this matters for tabs with 'refresh'
 // enabled, which are deliberately reloaded mid-rotation.
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
     if (changeInfo.status !== 'complete') return;
+    await ensureStateLoaded(); // The event may have just woken the worker.
     if (!running || tabId !== currentRotationTabId) return;
     resendCountdownState();
 });
 
-// Listen for removal from tablist
-chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
-    if (running) { // Only react if rotation is active
-        const validTabs = await getValidRotationTabs();
-        if (validTabs.length < 2) {
-            // console.log("[Background] Tab removed, less than 2 valid tabs remaining. Stopping rotation."); // For debugging
-            stopRotation();
-        }
-        // No need to immediately advance if active tab is removed;
-        // next alarm for 'rotate' will call rotateTabs(), which gets fresh list of valid tabs
-        // and determines the correct next tab.
+// Stop when closing a tab leaves too few tabs to rotate. If the closed tab was
+// the current one, the pending rotation timer still fires and rotateTabs() picks
+// the next tab from a fresh list.
+chrome.tabs.onRemoved.addListener(async () => {
+    await ensureStateLoaded(); // The event may have just woken the worker.
+    if (!running) return;
+    const validTabs = await getValidRotationTabs();
+    if (validTabs.length < 2) {
+        console.log("[Background] Tab closed; fewer than 2 tabs in rotation. Stopping.");
+        stopRotation();
     }
 });
 
@@ -941,7 +849,6 @@ ensureStateLoaded().then(() => {
             // persisted due-time instead of leaving the countdown stuck.
             restoreTimersAfterWake();
         } else if (startAtStartupEnabled) {
-            // console.log("[Background] Initial load: Start at startup enabled. Starting rotation with delay..."); // For debugging
             setTimeout(startRotation, 1500);
         }
     });
@@ -949,14 +856,10 @@ ensureStateLoaded().then(() => {
 
 // Listener specifically for browser startup
 chrome.runtime.onStartup.addListener(() => {
-    // console.log("[Background] Browser startup detected."); // For debugging
     loadAllSettings(() => { // Reread settings on browser startup
         updateIcon();
         if (startAtStartupEnabled && !running) {
-            // console.log("[Background] onStartup: Start at startup enabled. Starting rotation with shorter delay..."); // For debugging
             setTimeout(startRotation, 500);
-        } else {
-            // console.log("[Background] onStartup: Start at startup disabled or already running."); // For debugging
         }
     });
 });
@@ -967,10 +870,8 @@ chrome.action.onClicked.addListener(() => {
     // Rehydrate first so a freshly-woken worker toggles based on the real state.
     ensureStateLoaded().then(() => {
         if (running) {
-            // console.log("[Background] Icon clicked: Stopping rotation."); // For debugging
             stopRotation();
         } else {
-            // console.log("[Background] Icon clicked: Starting rotation."); // For debugging
             startRotation();
         }
     });

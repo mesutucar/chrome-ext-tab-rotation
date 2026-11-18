@@ -62,7 +62,6 @@
         label>input[type="checkbox"] {
             vertical-align: middle;
             margin-top: -1px;
-            /* Finjuster alignment */
         }
 
         button {
@@ -95,10 +94,9 @@
 
         td input[type="number"] {
             width: 80px;
-            /* Giver lidt plads til tal */
         }
 
-        /* Centrer checkbox i tabelcelle */
+        /* Center checkboxes in table cells */
         td input[type="checkbox"] {
             display: block;
             margin: 0 auto;
@@ -113,7 +111,7 @@
             <h1>Tab Rotation Options</h1>
         </div>
         <div class="section">
-            <h2>Globale Settings</h2>
+            <h2>Global Settings</h2>
             <label>
                 <input type="checkbox" id="fullscreenEnabled">
                 Activate Full-screen
@@ -126,7 +124,7 @@
                 <input type="checkbox" id="startAtStartupEnabled">
                 Start rotation at start-up
             </label>
-            <button id="saveGlobalSettings">Save Globale Settings</button>
+            <button id="saveGlobalSettings">Save Global Settings</button>
         </div>
         <div class="section">
             <h2>Settings Per Tab</h2>
@@ -135,7 +133,7 @@
                 <thead>
                     <tr>
                         <th>Title</th>
-                        <th>URL</th>
+                        <th>Host</th>
                         <th>Refresh</th>
                         <th>Displaytime (sec)</th>
                         <th>Include</th>
@@ -144,7 +142,7 @@
                 <tbody>
                 </tbody>
             </table>
-            <button id="saveTabSettings">Save Configuration Per-tab</button>
+            <button id="saveTabSettings">Save Per-tab Settings</button>
         </div>
     </div>
     <script src="options.js"></script>

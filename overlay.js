@@ -3,7 +3,7 @@
 // IMPORTANT: everything in this file lives inside one IIFE.
 //
 // This script can be injected into the same page more than once:
-//   1. by the manifest `content_scripts` entry (matches <all_urls>), and
+//   1. by the manifest `content_scripts` entry (matches https://*/*), and
 //   2. by background.js's chrome.scripting.executeScript() fallback, used when a
 //      message send reports "Receiving end does not exist" — which happens for
 //      tabs that were already open before the extension loaded, and for tabs
